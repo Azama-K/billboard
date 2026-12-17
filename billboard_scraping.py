@@ -15,6 +15,9 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; billboard-scraper)"}
 # "XXXTentacion" や "Lil Nas X" などの名前の一部を誤って分割しないようにする。
 SEPARATOR_RE = re.compile(r"\s+(?:Featuring|featuring|Feat\.|With|with|&|x|X|\+)\s+|,\s*")
 
+# Excel などで開いたときに数式として解釈される先頭文字(CSV インジェクション対策)
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
 # カンマを含むが分割してはいけないアーティスト名
 NAMES_WITH_COMMA = [
     "Tyler, The Creator",
@@ -58,8 +61,42 @@ def parse_chart(html):
     )
 
 
+def escape_csv_value(value):
+    """数式として実行されないよう、危険な先頭文字の前に ' を付ける。"""
+    if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def unescape_csv_value(value):
+    """escape_csv_value で付けた ' を取り除く。"""
+    if isinstance(value, str) and value.startswith("'") and value[1:].startswith(FORMULA_PREFIXES):
+        return value[1:]
+    return value
+
+
+def save_csv(df, filename=CSV_FILENAME):
+    """CSV インジェクション対策をした上で CSV に保存する。"""
+    safe = df.copy()
+    for col in ("song", "artist"):
+        safe[col] = safe[col].map(escape_csv_value)
+    safe.to_csv(filename, index=False, encoding="utf-8-sig")  # Excel で文字化けしないよう BOM 付き
+
+
+def load_csv(filename=CSV_FILENAME):
+    """save_csv で保存した CSV を読み込み、エスケープを元に戻す。"""
+    df = pd.read_csv(filename, encoding="utf-8-sig")
+    for col in ("song", "artist"):
+        df[col] = df[col].map(unescape_csv_value)
+    return df
+
+
 def split_artists(credit):
     """'A Featuring B & C' のような表記を ['A', 'B', 'C'] に分割する。"""
+    # 連続する空白を1つにまとめる。空白が大量に続く入力で
+    # SEPARATOR_RE の処理時間が2乗で伸びる(ReDoS)のを防ぐ。
+    credit = " ".join(credit.split())
+
     # カンマ入りの名前は一時的にプレースホルダーへ置き換えてから分割する
     protected = {}
     for k, name in enumerate(NAMES_WITH_COMMA):
@@ -98,10 +135,10 @@ def main():
     args = parser.parse_args()
 
     if args.from_csv:
-        df = pd.read_csv(CSV_FILENAME, encoding="utf-8-sig")
+        df = load_csv()
     else:
         df = parse_chart(fetch_html())
-        df.to_csv(CSV_FILENAME, index=False, encoding="utf-8-sig")  # Excel で文字化けしないよう BOM 付き
+        save_csv(df)
 
     for artist, n in count_artists(df).most_common(args.top):
         print(f"{n:3d}  {artist}")
